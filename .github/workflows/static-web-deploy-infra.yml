@@ -78,27 +78,54 @@ jobs:
 
       - name: Deploy Bicep
         if: ${{ github.event_name != 'pull_request' }}
+        id: bicep
         shell: bash
+        env:
+          RG: ${{ steps.rg.outputs.name }}
+          BICEP_PARAM: ${{ inputs.bicep_param }}
         run: |
           set -euo pipefail
-          RG='${{ steps.rg.outputs.name }}'
           deployment_name="infra-$(date +%Y%m%d%H%M%S)"
           echo "Deploying to resource group: $RG"
-          az deployment group create \
+          outputs=$(az deployment group create \
             --name "$deployment_name" \
             --resource-group "$RG" \
             --template-file infra/main.bicep \
-            --parameters '${{ inputs.bicep_param }}' \
-            --only-show-errors
+            --parameters "$BICEP_PARAM" \
+            --query '{staticWebAppName:properties.outputs.staticWebAppName}' --only-show-errors -o json)
+          name=$(jq -ers '
+            if length != 1 or (.[0] | type) != "object" or (.[0] | has("staticWebAppName") | not)
+            then error("Invalid Bicep deployment outputs.") else .[0].staticWebAppName end |
+            if . == null then ""
+            elif type == "object" and (.value | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]*\\z")) then .value
+            else error("Invalid staticWebAppName output.") end
+          ' <<< "$outputs")
+          printf 'static_web_app_name=%s\n' "$name" >> "$GITHUB_OUTPUT"
 
       - name: Output Static Web App details
         if: ${{ github.event_name != 'pull_request' }}
         shell: bash
+        env:
+          RG: ${{ steps.rg.outputs.name }}
+          STATIC_WEB_APP_NAME: ${{ steps.bicep.outputs.static_web_app_name }}
         run: |
           set -euo pipefail
-          RG='${{ steps.rg.outputs.name }}'
-          name=$(az staticwebapp list --resource-group "$RG" --query "[0].name" -o tsv)
-          hostname=$(az staticwebapp show --name "$name" --resource-group "$RG" --query "defaultHostname" -o tsv)
+          name=${STATIC_WEB_APP_NAME:-}
+          if [ -z "$name" ]; then
+            # Older caller templates may not export staticWebAppName.
+            sites=$(az staticwebapp list --resource-group "$RG" --only-show-errors -o json)
+            name=$(jq -ers '
+              if length == 1 and (.[0] | type == "array" and length == 1) and
+                 (.[0][0] | type == "object" and (.name | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]*\\z")))
+              then .[0][0].name
+              else error("Export staticWebAppName when the resource group does not identify exactly one Static Web App.") end
+            ' <<< "$sites")
+          fi
+          hostname=$(az staticwebapp show --name "$name" --resource-group "$RG" --query 'defaultHostname' --only-show-errors -o tsv)
+          if [ -z "$hostname" ]; then
+            echo "::error::Could not read the default hostname for $name."
+            exit 1
+          fi
           {
             echo "## Static Web App provisioned"
             echo ""

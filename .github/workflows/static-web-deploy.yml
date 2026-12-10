@@ -28,6 +28,11 @@ on:
         type: string
         required: false
         default: ''
+      static_web_app_name:
+        description: 'Exact Static Web App resource name. Falls back to vars.STATIC_WEB_APP_NAME or the only site in the resource group.'
+        type: string
+        required: false
+        default: ''
       test_command:
         description: 'Optional command run before build (e.g. "npm run lint && npm test"). Empty = skip.'
         type: string
@@ -117,21 +122,35 @@ jobs:
         if: ${{ github.actor != 'dependabot[bot]' }}
         id: swa
         shell: bash
-        run: |
+        env: &swa_target
+          RESOURCE_GROUP: ${{ inputs.resource_group || vars.RESOURCE_GROUP }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+          STATIC_WEB_APP_NAME: ${{ inputs.static_web_app_name || vars.STATIC_WEB_APP_NAME }}
+        run: &fetch_swa_token |
           set -euo pipefail
-          RG='${{ inputs.resource_group }}'
-          [ -z "$RG" ] && RG='${{ vars.RESOURCE_GROUP }}'
-          [ -z "$RG" ] && RG="rg-${{ github.event.repository.name }}"
-          name=$(az staticwebapp list --resource-group "$RG" --query "[0].name" -o tsv)
-          if [ -z "$name" ]; then
-            echo "::error::No Static Web App found in '$RG'. Run Deploy Infrastructure first."
+          RG=${RESOURCE_GROUP:-rg-$REPOSITORY_NAME}
+          sites=$(az staticwebapp list --resource-group "$RG" --only-show-errors -o json)
+          name=$(jq -ers --arg requested "${STATIC_WEB_APP_NAME:-}" '
+            if length != 1 or (.[0] | type) != "array" then error("Invalid Static Web App inventory.") else .[0] end |
+            if all(.[]; type == "object" and (.name | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]*\\z")))
+            then map(.name) else error("Invalid name in Static Web App inventory.") end |
+            if length == 0 then error("No Static Web App found. Run Deploy Infrastructure first.")
+            elif $requested != "" then
+              map(select(ascii_downcase == ($requested | ascii_downcase))) |
+              if length == 1 then .[0] else error("Configured Static Web App name does not identify a unique site in this resource group.") end
+            elif length == 1 then .[0]
+            else error("Multiple Static Web Apps found. Set static_web_app_name or STATIC_WEB_APP_NAME.") end
+          ' <<< "$sites")
+          token=$(az staticwebapp secrets list --name "$name" --resource-group "$RG" --query 'properties.apiKey' --only-show-errors -o tsv)
+          if [[ -z "$token" || "$token" == *[[:space:]]* ]]; then
+            echo "::error::Could not fetch a valid deployment token for $name."
             exit 1
           fi
-          token=$(az staticwebapp secrets list --name "$name" --resource-group "$RG" --query "properties.apiKey" -o tsv)
-          if [ -z "$token" ]; then echo "::error::Could not fetch deployment token for $name."; exit 1; fi
-          echo "::add-mask::$token"
-          echo "token=$token" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+          printf '::add-mask::%s\n' "$token"
+          {
+            printf 'token=%s\n' "$token"
+            printf 'name=%s\n' "$name"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Deploy to Azure Static Web Apps
         if: ${{ github.actor != 'dependabot[bot]' }}
@@ -162,15 +181,8 @@ jobs:
       - name: Fetch SWA deployment token
         id: swa
         shell: bash
-        run: |
-          set -euo pipefail
-          RG='${{ inputs.resource_group }}'
-          [ -z "$RG" ] && RG='${{ vars.RESOURCE_GROUP }}'
-          [ -z "$RG" ] && RG="rg-${{ github.event.repository.name }}"
-          name=$(az staticwebapp list --resource-group "$RG" --query "[0].name" -o tsv)
-          token=$(az staticwebapp secrets list --name "$name" --resource-group "$RG" --query "properties.apiKey" -o tsv)
-          echo "::add-mask::$token"
-          echo "token=$token" >> "$GITHUB_OUTPUT"
+        env: *swa_target
+        run: *fetch_swa_token
 
       - name: Close preview environment
         uses: Azure/static-web-apps-deploy@v1

@@ -1,0 +1,21 @@
+name: Test Static Web App selection
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/static-web-deploy.yml
+      - .github/workflows/static-web-deploy-infra.yml
+      - .github/workflows/test-static-web-selection.yml
+      - tests/test_static_web_selection.py
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check target selection against a simulated Azure CLI
+        run: python3 -m unittest discover -s tests -p test_static_web_selection.py -v
