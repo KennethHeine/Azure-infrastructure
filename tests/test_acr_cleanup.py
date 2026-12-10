@@ -66,7 +66,9 @@ az() {
       jq -er --arg url "${args[4]}" 'if has($url) then .[$url] | tojson else error("unexpected execution URL") end' execution-pages.json
       return ;;
     "acr manifest list-metadata")
-      if [[ " $* " == *" --top 1000 "* ]]; then cat capped-manifests.json; else cat manifests.json; fi
+      if [[ "${args[6]}" != "$IMAGE_REPO" ]]; then
+        jq -er --arg repo "${args[6]}" 'if has($repo) then .[$repo] | tojson else error("unexpected repository") end' extra-manifests.json
+      elif [[ " $* " == *" --top 1000 "* ]]; then cat capped-manifests.json; else cat manifests.json; fi
       return ;;
     "acr manifest show") cat "${args[6]#*@}.json"; return ;;
     "acr repository delete") echo "${args[6]}" >> deletes; return ;;
@@ -81,13 +83,15 @@ az() {
 """
 
 
-def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, bodies=None, jobs=None, pages=None, calls=None):
+def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, extra_metadata=None,
+                bodies=None, jobs=None, pages=None, calls=None):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         if metadata is None:
             metadata = [manifest(ACTIVE, tags=[TAG]), manifest(UNUSED, tags=["2" * 40])]
         (root / "manifests.json").write_text(json.dumps(metadata))
         (root / "capped-manifests.json").write_text(json.dumps(metadata[:1000]))
+        (root / "extra-manifests.json").write_text(json.dumps(extra_metadata or {}))
         for digest, body in (bodies or {}).items():
             (root / f"{digest}.json").write_text("" if body is None else json.dumps(body))
         if jobs is None:
@@ -100,7 +104,9 @@ def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, bodies
         (root / "calls").touch()
         (root / "deletes").touch()
         env = dict(PATH=os.environ["PATH"], HOME=str(root), ACR="example", LOGIN="example.invalid", RG="rg-fixture",
-                   SHARED_ACR="true", IMAGE_REPO=REPO, EXTRA_IMAGES="[]", KEEP="0",
+                   SHARED_ACR="true", IMAGE_REPO=REPO,
+                   EXTRA_IMAGES=json.dumps([{"suffix": repo.removeprefix(REPO)} for repo in (extra_metadata or {})]),
+                   KEEP="0",
                    ARM=ARM, FAIL_AT=fail_at, IN_USE_BY=in_use_by, REFERENCE=reference)
         result = subprocess.run(["bash", "-c", FAKES + CLEANUP], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
@@ -125,11 +131,41 @@ class AcrCleanupTests(unittest.TestCase):
                 self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
 
     def test_an_image_pinned_by_digest_survives_even_if_the_tag_has_moved(self):
-        for suffix in (f"@{ACTIVE}", f":old-tag@{ACTIVE}"):
+        metadata = [manifest(ACTIVE), manifest(UNUSED, tags=[TAG])]
+        for suffix in (f"@{ACTIVE}", f":old-tag@{ACTIVE}", f":{TAG}@{ACTIVE}"):
             with self.subTest(suffix=suffix):
-                result, deletes = run_cleanup(in_use_by="revision", reference=f"example.invalid/{REPO}{suffix}")
+                result, deletes = run_cleanup(metadata=metadata, in_use_by="revision",
+                                              reference=f"example.invalid/{REPO}{suffix}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_external_reference_does_not_require_local_resolution(self):
+        for reference in (f"example.invalid/another/app@{INDEX}", f"external.invalid/{REPO}:missing"):
+            with self.subTest(reference=reference):
+                result, deletes = run_cleanup(in_use_by="revision", reference=reference)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(deletes, [f"{REPO}@{ACTIVE}", f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_unresolved_in_use_roots_preserve_their_possible_oci_children(self):
+        for suffix in (f"@{INDEX}", f":{TAG}", ""):
+            with self.subTest(suffix=suffix):
+                result, deletes = run_cleanup(
+                    metadata=[manifest(ACTIVE), manifest(UNUSED)], bodies={INDEX: index_body(ACTIVE)},
+                    in_use_by="revision", reference=f"example.invalid/{REPO}{suffix}",
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("unresolved in-use image refs", result.stderr)
+                self.assertEqual(deletes, [], result.stdout)
+
+    def test_extra_repository_checks_its_own_refs_before_deletion(self):
+        extra_repo = REPO + "-worker"
+        result, deletes = run_cleanup(
+            metadata=[manifest(UNUSED)], extra_metadata={extra_repo: [manifest(ACTIVE)]},
+            in_use_by="revision", reference=f"example.invalid/{extra_repo}@{INDEX}",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"unresolved in-use image refs in {extra_repo}", result.stderr)
+        self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
 
     def test_retains_descendants_of_nested_indexes_across_metadata_shapes(self):
         typed_parent = manifest(INDEX, tags=["latest"], media_type=INDEX_TYPE)
@@ -161,11 +197,30 @@ class AcrCleanupTests(unittest.TestCase):
                 self.assertEqual(deletes, [], result.stdout)
 
     def test_invalid_manifest_metadata_stops_deletion(self):
-        for invalid in (manifest(ACTIVE, updated="unknown"), manifest(UNUSED), {"digest": ACTIVE}):
+        for invalid in (
+            manifest(ACTIVE, updated="unknown"), manifest(UNUSED), {"digest": ACTIVE},
+            manifest(ACTIVE, updated="2025-01-00T00:00:00Z"),
+            manifest(ACTIVE, updated="2025-02-29T00:00:00Z"),
+            manifest(ACTIVE, updated="2025-01-01T00:00:00Zjunk"),
+            manifest(ACTIVE, updated="2025-01-01T00:00:00+01:00"),
+        ):
             with self.subTest(invalid=invalid):
                 result, deletes = run_cleanup(metadata=[manifest(UNUSED), invalid])
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(deletes, [], result.stdout)
+
+    def test_utc_fractional_seconds_preserve_the_full_cutoff(self):
+        for timestamp, recent in (
+            ("2026-01-02T00:00:00.0000001Z", True),
+            ("2026-01-02T00:00:00.5+00:00", True),
+            ("2026-01-02T00:00:00.0000000Z", False),
+            ("2026-01-01T23:59:59.9999999Z", False),
+            ("2024-02-29T00:00:00.1234567Z", False),
+        ):
+            with self.subTest(timestamp=timestamp):
+                result, deletes = run_cleanup(metadata=[manifest(ACTIVE, updated=timestamp)])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(deletes, [] if recent else [f"{REPO}@{ACTIVE}"], result.stdout)
 
     def test_retains_overridden_images_from_unfinished_job_executions_on_later_pages(self):
         for status in ("Running", "Processing", "Degraded", "Unknown", "NewProviderStatus"):
@@ -189,10 +244,20 @@ class AcrCleanupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(deletes, [f"{REPO}@{ACTIVE}", f"{REPO}@{UNUSED}"], result.stdout)
 
+    def test_missing_and_null_next_link_are_valid_terminal_pages(self):
+        execution = {"properties": {"status": "Running", "template": template(main=f"example.invalid/{REPO}@{ACTIVE}")}}
+        for terminal in ({"value": [execution]}, {"value": [execution], "nextLink": None}):
+            with self.subTest(terminal=terminal):
+                result, deletes = run_cleanup(in_use_by="job", reference=EXTERNAL_IMAGE,
+                                              pages={FIRST_PAGE: terminal})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+
     def test_failed_or_incomplete_job_execution_inventory_stops_deletion(self):
         for response in ({}, {"value": [{"properties": {"status": "Running"}}]},
                          {"value": [{"properties": {"template": template()}}]},
                          {"value": [{"properties": {"status": "Running", "template": template(main=None)}}]},
+                         {"value": [], "nextLink": ""},
                          {"value": [], "nextLink": FIRST_PAGE},
                          {"value": [], "nextLink": "https://wrong.example.invalid"},
                          {"value": [], "nextLink": FIRST_PAGE.replace("/example-job/", "/another-job/")},

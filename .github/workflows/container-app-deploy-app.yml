@@ -544,7 +544,9 @@ jobs:
                     else empty end
                   ' <<< "$executions"
                   page=$(jq -r '.nextLink |
-                    if . == null then empty elif type == "string" then . else error("invalid job execution continuation") end
+                    if . == null then empty
+                    elif type == "string" and length > 0 then .
+                    else error("invalid job execution continuation") end
                   ' <<< "$executions")
                 done
               done
@@ -582,9 +584,14 @@ jobs:
             meta=$(az acr manifest list-metadata -r "$ACR" -n "$repo" \
               --orderby time_desc -o json --only-show-errors)
             if ! jq -es '
+              def utc_update_time:
+                type == "string" and
+                test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$") and
+                ((.[0:19] + "Z") as $whole |
+                  try (($whole | fromdateiso8601 | todateiso8601) == $whole) catch false);
               length == 1 and (.[0] | type == "array" and all(.[];
                 (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")) and
-                (.lastUpdateTime | type == "string" and test("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}")) and
+                (.lastUpdateTime | utc_update_time) and
                 (.tags == null or (.tags | type == "array" and all(.[]; type == "string"))) and
                 (.mediaType == null or (.mediaType | type == "string")) and
                 (.references == null or (.references | type == "array"))) and
@@ -594,23 +601,32 @@ jobs:
               exit 1
             fi
 
-            inuse_tags=$(awk -F'[:@]' -v r="$repo:" 'index($0, r) == 1 {print $2}' <<< "$inuse_refs")
-            # Both repo@digest and repo:tag@digest pin the manifest by digest.
+            inuse_tags=$(awk -F: -v r="$repo" '
+              $0 == r {print "latest"}
+              $1 == r && NF == 2 && $0 !~ /@/ {print $2}
+            ' <<< "$inuse_refs")
+            # A digest pin is authoritative even when the optional tag has moved or disappeared.
             inuse_digests=$(awk -F@ -v r="$repo" 'NF == 2 && ($1 == r || index($1, r ":") == 1) {print $2}' <<< "$inuse_refs")
 
-            keep=$(echo "$meta" | jq -r --arg cutoff "$cutoff" --argjson keep "$KEEP" \
+            keep=$(jq -r --arg cutoff "$cutoff" --argjson keep "$KEEP" --arg repo "$repo" \
               --arg inuse_tags "$inuse_tags" --arg inuse_digests "$inuse_digests" '
               ($inuse_tags    | split("\n") | map(select(length>0))) as $itags |
               ($inuse_digests | split("\n") | map(select(length>0))) as $idigs |
-              [ .[] | select(
-                  ((.tags // []) | any(. == "latest")) or
-                  ((.tags // []) | any(test("^[0-9a-f]{40}$") | not)) or
-                  ((.tags // []) | any(. as $t | $itags | index($t))) or
-                  (.digest as $d | $idigs | index($d)) or
-                  ((.lastUpdateTime[0:19]) > $cutoff)
-                ) | .digest ] +
-              [ [ .[] | select((.tags // []) | length > 0) ] | .[0:$keep][] | .digest ]
-              | unique | .[]')
+              if ($itags - [ .[] | (.tags // [])[] ]) != [] or ($idigs - [ .[].digest ]) != [] then
+                error("unresolved in-use image refs in \($repo); refusing cleanup")
+              else
+                # Normalize UTC suffixes and all-zero fractions while preserving newer fractional timestamps.
+                [ .[] | select(
+                    ((.tags // []) | any(. == "latest")) or
+                    ((.tags // []) | any(test("^[0-9a-f]{40}$") | not)) or
+                    ((.tags // []) | any(. as $t | $itags | index($t))) or
+                    (.digest as $d | $idigs | index($d)) or
+                    ((.lastUpdateTime | sub("(\\.0+)?(Z|\\+00:00)$"; "")) > $cutoff)
+                  ) | .digest ] +
+                [ [ .[] | select((.tags // []) | length > 0) ] | .[0:$keep][] | .digest ]
+                | unique | .[]
+              end
+            ' <<< "$meta")
 
             # A kept OCI index can itself reference another index. Walk every
             # retained descendant before deciding which manifests to delete.
