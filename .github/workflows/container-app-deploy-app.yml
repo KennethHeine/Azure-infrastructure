@@ -481,29 +481,42 @@ jobs:
 
           # 1. Image refs in use anywhere in this resource group. set -e: if
           #    any of these queries fails we abort here, deleting nothing.
-          app_names=$(az containerapp list -g "$RG" --query "[].name" -o tsv)
+          workload_filter='
+            def inventory:
+              if length == 1 and (.[0] | type == "array" and all(.[]; type == "object")) then .[0][]
+              else error("invalid workload inventory") end;
+            def container_images:
+              if type == "object" and (.containers | type == "array" and length > 0) and
+                 (.initContainers == null or (.initContainers | type == "array")) then
+                (.containers[], (.initContainers // [])[]) |
+                if type == "object" and (.image | type == "string" and test("\\A\\S+\\z")) then .image
+                else error("missing container image") end
+              else error("missing or incomplete container template") end;
+          '
+          # JMESPath projections drop nulls. Validate the full inventories
+          # before extracting names or images from them.
+          apps=$(az containerapp list -g "$RG" --only-show-errors -o json)
+          app_names=$(jq -rs "$workload_filter"'
+            inventory | .name |
+            if type == "string" and test("\\A[a-z][a-z0-9-]*\\z") then . else error("invalid app name") end
+          ' <<< "$apps")
           inuse_refs=$(
             # Bash clears errexit inside command substitutions. Each inventory
             # read must succeed before the cleanup can use the combined result.
             set -e
             for app in $app_names; do
-              az containerapp revision list -n "$app" -g "$RG" \
-                --query "[?properties.active][].properties.template.containers[].image" -o tsv
-              az containerapp revision list -n "$app" -g "$RG" \
-                --query "[?properties.active][].properties.template.initContainers[].image" -o tsv
+              # --all avoids filtering out an unknown active state in the CLI.
+              revisions=$(az containerapp revision list -n "$app" -g "$RG" --all --only-show-errors -o json)
+              jq -rs "$workload_filter"'
+                inventory | .properties.active as $active |
+                if ($active | type) != "boolean" then error("invalid revision active state")
+                elif $active then .properties.template | container_images
+                else empty end
+              ' <<< "$revisions"
             done
-            az container list -g "$RG" --query "[].containers[].image" -o tsv
-            az container list -g "$RG" --query "[].initContainers[].image" -o tsv
+            groups=$(az container list -g "$RG" --only-show-errors -o json)
+            jq -rs "$workload_filter"'inventory | container_images' <<< "$groups"
 
-            job_image_filter='
-              def template_images:
-                .properties.template |
-                if type == "object" and (.containers | type == "array" and length > 0) and
-                   (.initContainers == null or (.initContainers | type == "array")) then
-                  (.containers[], (.initContainers // [])[]) | .image |
-                  if type == "string" and test("^\\S+$") then . else error("missing job image") end
-                else error("missing or incomplete job template") end;
-            '
             jobs=$(az containerapp job list -g "$RG" --only-show-errors -o json \
               --query '[].{id:id,properties:{template:{containers:properties.template.containers[].{image:image},initContainers:properties.template.initContainers[].{image:image}}}}')
             job_ids=$(jq -rs --arg rg "$RG" '
@@ -512,7 +525,7 @@ jobs:
                 test("^/subscriptions/[a-f0-9-]{36}/resourceGroups/[a-z0-9_.()-]+/providers/Microsoft\\.App/jobs/[a-z][a-z0-9-]*$"; "i") and
                 ((split("/")[4] | ascii_downcase) == ($rg | ascii_downcase)) then . else error("invalid job resource ID") end
             ' <<< "$jobs")
-            jq -r "$job_image_filter"'.[] | template_images' <<< "$jobs"
+            jq -r "$workload_filter"'.[] | .properties.template | container_images' <<< "$jobs"
 
             if [[ -n "$job_ids" ]]; then
               arm=$(az cloud show --query endpoints.resourceManager --only-show-errors -o tsv)
@@ -535,12 +548,12 @@ jobs:
                   fi
                   seen_pages["$page"]=1
                   executions=$(az rest --method get --url "$page" --only-show-errors -o json)
-                  jq -rs "$job_image_filter"'
+                  jq -rs "$workload_filter"'
                     if length != 1 or (.[0].value | type != "array") then error("invalid job execution list") else .[0].value[] end |
                     .properties.status as $status |
                     if ($status | type != "string" or test("^\\s*$")) then error("missing job execution status")
                     elif (["succeeded", "failed", "stopped"] | index($status | ascii_downcase)) == null then
-                      template_images
+                      .properties.template | container_images
                     else empty end
                   ' <<< "$executions"
                   page=$(jq -r '.nextLink |

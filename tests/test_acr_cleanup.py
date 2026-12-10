@@ -36,24 +36,32 @@ def index_body(*children):
 
 
 def template(main=EXTERNAL_IMAGE, init=None):
-    result = {"containers": [{"image": main}]}
+    result = {"containers": [{"name": "main", "image": main}]}
     if init is not None:
-        result["initContainers"] = [{"image": init}]
+        result["initContainers"] = [{"name": "init", "image": init}]
     return result
+
+
+def revision(*, active=True, main=EXTERNAL_IMAGE, init=None):
+    return {"name": "sample-app--test", "properties": {"active": active, "template": template(main, init)}}
+
 
 # Override az in the shell that executes the workflow. No account or network is used.
 FAKES = """
 date() { echo 2026-01-02T00:00:00; }
 az() {
-  local query='' kind=''
+  local query='' kind='' output=''
   local -a args=("$@")
   for ((i=0; i<${#args[@]}; i++)); do
     if [[ "${args[i]}" == --query ]]; then query="${args[i+1]}"; fi
+    if [[ "${args[i]}" == -o ]]; then output="${args[i+1]}"; fi
   done
   case "$1 $2 $3" in
     "acr show-usage -n") echo 0; return ;;
     "containerapp list -g") kind=apps ;;
-    "containerapp revision list") kind=revision ;;
+    "containerapp revision list")
+      [[ " $* " == *" --all "* ]] || return 90
+      kind=revision ;;
     "container list -g") kind=aci ;;
     "containerapp job list")
       [[ "$FAIL_AT" != job ]] || return 42
@@ -74,17 +82,16 @@ az() {
     "acr repository delete") echo "${args[6]}" >> deletes; return ;;
     *) echo "Unexpected az command: $*" >&2; return 90 ;;
   esac
-  if [[ "$query" == *initContainers* ]]; then kind="$kind-init"; fi
+  echo "$kind" >> inventory-reads
   if [[ "$kind" == "$FAIL_AT" ]]; then return 42; fi
-  if [[ "$kind" == apps ]]; then echo sample-app; fi
-  if [[ "$kind" == "$IN_USE_BY" ]]; then echo "$REFERENCE"; fi
-  return 0
+  [[ -z "$query" && "$output" == json ]] || return 90
+  cat "$kind.json"
 }
 """
 
 
 def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, extra_metadata=None,
-                bodies=None, jobs=None, pages=None, calls=None):
+                bodies=None, jobs=None, pages=None, calls=None, inventories=None, inventory_reads=None):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         if metadata is None:
@@ -94,6 +101,18 @@ def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, extra_
         (root / "extra-manifests.json").write_text(json.dumps(extra_metadata or {}))
         for digest, body in (bodies or {}).items():
             (root / f"{digest}.json").write_text("" if body is None else json.dumps(body))
+        workloads = {
+            "apps": [{"name": "sample-app", "properties": {"provisioningState": "Succeeded"}}],
+            "revision": [revision(main=reference if in_use_by == "revision" else EXTERNAL_IMAGE,
+                                  init=reference if in_use_by == "revision-init" else None)],
+            "aci": [{"name": "sample-aci", **template(
+                reference if in_use_by == "aci" else EXTERNAL_IMAGE,
+                reference if in_use_by == "aci-init" else None,
+            )}] if in_use_by in ("aci", "aci-init") else [],
+            **(inventories or {}),
+        }
+        for kind, workload in workloads.items():
+            (root / f"{kind}.json").write_text(json.dumps(workload))
         if jobs is None:
             jobs = [{"id": JOB_ID, "properties": {"template": template(
                 reference if in_use_by == "job" else EXTERNAL_IMAGE,
@@ -103,21 +122,24 @@ def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, extra_
         (root / "execution-pages.json").write_text(json.dumps({FIRST_PAGE: {"value": []}} if pages is None else pages))
         (root / "calls").touch()
         (root / "deletes").touch()
+        (root / "inventory-reads").touch()
         env = dict(PATH=os.environ["PATH"], HOME=str(root), ACR="example", LOGIN="example.invalid", RG="rg-fixture",
                    SHARED_ACR="true", IMAGE_REPO=REPO,
                    EXTRA_IMAGES=json.dumps([{"suffix": repo.removeprefix(REPO)} for repo in (extra_metadata or {})]),
                    KEEP="0",
-                   ARM=ARM, FAIL_AT=fail_at, IN_USE_BY=in_use_by, REFERENCE=reference)
+                   ARM=ARM, FAIL_AT=fail_at)
         result = subprocess.run(["bash", "-c", FAKES + CLEANUP], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
         if calls is not None:
             calls.extend((root / "calls").read_text().splitlines())
+        if inventory_reads is not None:
+            inventory_reads.extend((root / "inventory-reads").read_text().splitlines())
         return result, (root / "deletes").read_text().splitlines()
 
 
 class AcrCleanupTests(unittest.TestCase):
     def test_inventory_errors_stop_all_deletes(self):
-        for kind in ("apps", "revision", "revision-init", "aci", "aci-init", "job"):
+        for kind in ("apps", "revision", "aci", "job"):
             with self.subTest(kind=kind):
                 result, deletes = run_cleanup(fail_at=kind)
                 self.assertEqual(deletes, [], result.stdout)
@@ -129,6 +151,45 @@ class AcrCleanupTests(unittest.TestCase):
                 result, deletes = run_cleanup(in_use_by=kind, reference=f"example.invalid/{REPO}:{TAG}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_incomplete_app_revision_and_aci_inventories_stop_all_deletes(self):
+        inventory_cases = {
+            "apps": [None, [{}], [{"name": None}], [{"name": "sample-app\nsecond-app"}]],
+            "revision": [None, [{"properties": {}}], [revision(active=None)],
+                         [{"properties": {"active": True}}],
+                         [{"properties": {"active": True, "template": {"containers": []}}}],
+                         [revision(main=None)],
+                         [{"properties": {"active": True, "template": {**template(), "initContainers": [{}]}}}]],
+            "aci": [None, [{"name": "sample-aci"}], [{**template(), "containers": None}],
+                    [template(main=None)], [{**template(), "initContainers": [{}]}]],
+        }
+        for kind, values in inventory_cases.items():
+            for value in values:
+                with self.subTest(kind=kind, value=value):
+                    result, deletes = run_cleanup(inventories={kind: value})
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(deletes, [], result.stdout)
+
+    def test_empty_workload_inventories_permit_cleanup(self):
+        for inventories in ({"apps": [], "aci": []}, {"revision": [], "aci": []}):
+            with self.subTest(inventories=inventories):
+                result, deletes = run_cleanup(inventories=inventories)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(deletes, [f"{REPO}@{ACTIVE}", f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_optional_init_and_inactive_revisions_do_not_block_cleanup(self):
+        active = revision(main=f"example.invalid/{REPO}:{TAG}")
+        active["properties"]["template"]["initContainers"] = None
+        inactive = {"name": "sample-app--inactive", "properties": {"active": False}}
+        old_image = revision(active=False, main=f"example.invalid/{REPO}@{UNUSED}")
+        reads = []
+        result, deletes = run_cleanup(inventories={"revision": [inactive, old_image, active],
+                                                   "aci": [{"name": "sample-aci", **template(), "initContainers": None},
+                                                           {"name": "sample-empty-init", **template(), "initContainers": []}]},
+                                      inventory_reads=reads)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+        self.assertEqual(reads, ["apps", "revision", "aci"])
 
     def test_an_image_pinned_by_digest_survives_even_if_the_tag_has_moved(self):
         metadata = [manifest(ACTIVE), manifest(UNUSED, tags=[TAG])]
