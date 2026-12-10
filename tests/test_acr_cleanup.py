@@ -14,7 +14,19 @@ CLEANUP = textwrap.dedent(STEP.split("        run: |\n", 1)[1].split("\n      - 
 REPO = "fixture/app"
 ACTIVE = "sha256:" + "a" * 64
 UNUSED = "sha256:" + "b" * 64
+INDEX = "sha256:" + "c" * 64
+NESTED_INDEX = "sha256:" + "d" * 64
 TAG = "1" * 40
+IMAGE_TYPE = "application/vnd.oci.image.manifest.v1+json"
+INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
+
+
+def manifest(digest, *, tags=None, media_type=IMAGE_TYPE, updated="2025-01-01T00:00:00Z"):
+    return {"digest": digest, "tags": tags, "mediaType": media_type, "lastUpdateTime": updated}
+
+
+def index_body(*children):
+    return {"schemaVersion": 2, "mediaType": INDEX_TYPE, "manifests": [{"digest": child} for child in children]}
 
 # Override az in the shell that executes the workflow. No account or network is used.
 FAKES = """
@@ -31,7 +43,10 @@ az() {
     "containerapp revision list") kind=revision ;;
     "container list -g") kind=aci ;;
     "containerapp job list") kind=job ;;
-    "acr manifest list-metadata") cat manifests.json; return ;;
+    "acr manifest list-metadata")
+      if [[ " $* " == *" --top 1000 "* ]]; then cat capped-manifests.json; else cat manifests.json; fi
+      return ;;
+    "acr manifest show") cat "${args[6]#*@}.json"; return ;;
     "acr repository delete") echo "${args[6]}" >> deletes; return ;;
     *) echo "Unexpected az command: $*" >&2; return 90 ;;
   esac
@@ -44,17 +59,17 @@ az() {
 """
 
 
-def run_cleanup(*, fail_at="", in_use_by="", reference=""):
+def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, bodies=None):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
-        metadata = [
-            {"digest": digest, "tags": [tag], "mediaType": "application/vnd.oci.image.manifest.v1+json",
-             "lastUpdateTime": "2025-01-01T00:00:00Z"}
-            for digest, tag in [(ACTIVE, TAG), (UNUSED, "2" * 40)]
-        ]
+        if metadata is None:
+            metadata = [manifest(ACTIVE, tags=[TAG]), manifest(UNUSED, tags=["2" * 40])]
         (root / "manifests.json").write_text(json.dumps(metadata))
+        (root / "capped-manifests.json").write_text(json.dumps(metadata[:1000]))
+        for digest, body in (bodies or {}).items():
+            (root / f"{digest}.json").write_text("" if body is None else json.dumps(body))
         (root / "deletes").touch()
-        env = dict(os.environ, ACR="example", LOGIN="example.invalid", RG="rg-fixture",
+        env = dict(PATH=os.environ["PATH"], HOME=str(root), ACR="example", LOGIN="example.invalid", RG="rg-fixture",
                    SHARED_ACR="true", IMAGE_REPO=REPO, EXTRA_IMAGES="[]", KEEP="0",
                    FAIL_AT=fail_at, IN_USE_BY=in_use_by, REFERENCE=reference)
         result = subprocess.run(["bash", "-c", FAKES + CLEANUP], cwd=root, env=env,
@@ -83,3 +98,39 @@ class AcrCleanupTests(unittest.TestCase):
                 result, deletes = run_cleanup(in_use_by="revision", reference=f"example.invalid/{REPO}{suffix}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_retains_descendants_of_nested_indexes_across_metadata_shapes(self):
+        typed_parent = manifest(INDEX, tags=["latest"], media_type=INDEX_TYPE)
+        untyped_parent = {field: value for field, value in typed_parent.items() if field != "mediaType"}
+        bodies = {INDEX: index_body(NESTED_INDEX), NESTED_INDEX: index_body(ACTIVE)}
+        for parent in (typed_parent, untyped_parent, {**untyped_parent, "references": [{"digest": NESTED_INDEX}]}):
+            with self.subTest(parent=parent):
+                metadata = [parent, manifest(NESTED_INDEX, media_type=INDEX_TYPE), manifest(ACTIVE), manifest(UNUSED)]
+                result, deletes = run_cleanup(metadata=metadata, bodies=bodies)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_retains_children_whose_kept_parent_is_beyond_the_first_thousand(self):
+        recent = [manifest(f"sha256:{i:064x}", updated="2026-01-02T00:00:01Z") for i in range(999)]
+        metadata = recent + [manifest(ACTIVE), manifest(INDEX, tags=["latest"], media_type=INDEX_TYPE,
+                                                      updated="2024-01-01T00:00:00Z"), manifest(UNUSED)]
+
+        result, deletes = run_cleanup(metadata=metadata, bodies={INDEX: index_body(ACTIVE)})
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_incomplete_index_inventory_stops_deletion(self):
+        metadata = [manifest(INDEX, tags=["latest"], media_type=INDEX_TYPE), manifest(UNUSED)]
+        for bodies in ({}, {INDEX: None}, {INDEX: {"schemaVersion": 2}}, {INDEX: index_body(ACTIVE)}):
+            with self.subTest(bodies=bodies):
+                result, deletes = run_cleanup(metadata=metadata, bodies=bodies)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(deletes, [], result.stdout)
+
+    def test_invalid_manifest_metadata_stops_deletion(self):
+        for invalid in (manifest(ACTIVE, updated="unknown"), manifest(UNUSED), {"digest": ACTIVE}):
+            with self.subTest(invalid=invalid):
+                result, deletes = run_cleanup(metadata=[manifest(UNUSED), invalid])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(deletes, [], result.stdout)

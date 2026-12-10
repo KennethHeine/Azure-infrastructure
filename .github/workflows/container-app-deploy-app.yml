@@ -423,10 +423,10 @@ jobs:
   # Post-deploy registry cleanup. Each deploy pushes <repo>:<sha> (+ extra
   # images) and the weekly base-image refresh leaves untagged manifests behind;
   # nothing else ever deletes, so a Basic ACR (10 GiB included) grows past its
-  # quota into per-GiB overage. This job deletes stale manifests while NEVER
-  # touching anything that could still be pulled:
+  # quota into per-GiB overage. This job deletes stale manifests using these
+  # retention rules:
   #   keep — any digest referenced by an active Container App revision, an ACI
-  #          container group, or a Container Apps job in this resource group
+  #          container group, or a Container Apps job template in this resource group
   #          (scale-to-zero apps and ACI sessions re-pull on start, so an
   #          in-use tag must keep resolving);
   #        — the `latest` tag (ACI sessions are launched from it);
@@ -523,10 +523,22 @@ jobs:
 
           for repo in $repos; do
             echo "=== repository: $repo"
-            # time_desc so the newest-N slice below is correct; if a registry
-            # ever exceeds --top, the unseen tail is simply not deleted yet.
+            # The CLI follows continuation links when --top is omitted. An
+            # older index can reference a child that sorts ahead of it.
             meta=$(az acr manifest list-metadata -r "$ACR" -n "$repo" \
-              --orderby time_desc --top 1000 -o json --only-show-errors)
+              --orderby time_desc -o json --only-show-errors)
+            if ! jq -es '
+              length == 1 and (.[0] | type == "array" and all(.[];
+                (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")) and
+                (.lastUpdateTime | type == "string" and test("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}")) and
+                (.tags == null or (.tags | type == "array" and all(.[]; type == "string"))) and
+                (.mediaType == null or (.mediaType | type == "string")) and
+                (.references == null or (.references | type == "array"))) and
+              ([.[].digest] | length == (unique | length)))
+            ' <<< "$meta" >/dev/null; then
+              echo "::error::Invalid manifest inventory for $repo; refusing cleanup."
+              exit 1
+            fi
 
             inuse_tags=$(awk -F'[:@]' -v r="$repo:" 'index($0, r) == 1 {print $2}' <<< "$inuse_refs")
             # Both repo@digest and repo:tag@digest pin the manifest by digest.
@@ -546,27 +558,61 @@ jobs:
               [ [ .[] | select((.tags // []) | length > 0) ] | .[0:$keep][] | .digest ]
               | unique | .[]')
 
-            # Children of kept multi-arch indexes are kept too.
+            # A kept OCI index can itself reference another index. Walk every
+            # retained descendant before deciding which manifests to delete.
+            # ACR metadata can omit mediaType and expose references instead.
+            inventory=$(jq -r '
+              sort_by(.digest)[] |
+              [ .digest,
+                (if ((.references // []) | length > 0) or ((.mediaType // "") | test("image.index|manifest.list")) then "index"
+                 elif ((.mediaType // "") | test("^(application/vnd.oci.image.manifest.v1|application/vnd.docker.distribution.manifest.v[12])\\+json$"))
+                      or (.mediaType == null and .references == []) then "leaf"
+                 else "unknown" end),
+                ((.tags // []) | join(",")) ] | @tsv
+            ' <<< "$meta")
+            declare -A kinds=()
+            while IFS=$'\t' read -r d kind tags; do
+              if [[ -n "$d" ]]; then kinds[$d]=$kind; fi
+            done <<< "$inventory"
+            pending=()
+            declare -A retained=()
             for d in $keep; do
-              mt=$(echo "$meta" | jq -r --arg d "$d" '.[] | select(.digest==$d) | .mediaType')
-              case "$mt" in
-                *image.index*|*manifest.list*)
-                  kids=$(az acr manifest show -r "$ACR" -n "${repo}@${d}" -o json --only-show-errors | jq -r '.manifests[].digest')
-                  keep=$(printf '%s\n%s\n' "$keep" "$kids" | sort -u)
-                  ;;
-              esac
+              retained[$d]=1
+              pending+=("$d")
+            done
+            for ((i=0; i<${#pending[@]}; i++)); do
+              d=${pending[i]}
+              kind=${kinds[$d]-}
+              if [[ -z "$kind" ]]; then
+                echo "::error::Missing retained manifest ${repo}@${d}; refusing cleanup."
+                exit 1
+              fi
+              if [[ "$kind" == "leaf" ]]; then continue; fi
+              kids=$(az acr manifest show -r "$ACR" -n "${repo}@${d}" -o json --only-show-errors | jq -rs --arg kind "$kind" '
+                if length != 1 or (.[0] | type != "object") then error("invalid manifest body") else .[0] end |
+                if $kind == "index" or has("manifests") or ((.mediaType // "") | test("image.index|manifest.list")) then
+                  .manifests | if type == "array" and all(.[];
+                    (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))) then .[].digest
+                  else error("invalid manifest index") end
+                elif has("layers") or has("fsLayers") or has("blobs") then empty
+                else error("unrecognized manifest body") end
+              ')
+              for child in $kids; do
+                if [[ -v retained[$child] ]]; then continue; fi
+                retained[$child]=1
+                pending+=("$child")
+              done
             done
 
-            all=$(echo "$meta" | jq -r '.[].digest')
-            for d in $(comm -23 <(echo "$all" | sort -u) <(echo "$keep" | sort -u)); do
-              tags=$(echo "$meta" | jq -r --arg d "$d" '.[] | select(.digest==$d) | (.tags // []) | join(",")')
+            while IFS=$'\t' read -r d kind tags; do
+              if [[ -z "$d" || -v retained[$d] ]]; then continue; fi
               echo "deleting ${repo}@${d} tags=[${tags}]"
-              if az acr repository delete -n "$ACR" --image "${repo}@${d}" --yes --only-show-errors; then
+              if az acr repository delete -n "$ACR" --image "${repo}@${d}" --yes --only-show-errors </dev/null; then
                 deleted=$((deleted+1))
               else
                 echo "::warning::Failed to delete ${repo}@${d}; leaving it for the next run."
               fi
-            done
+            done <<< "$inventory"
           done
 
           after=$(usage)
