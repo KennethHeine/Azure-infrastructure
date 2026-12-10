@@ -426,7 +426,8 @@ jobs:
   # quota into per-GiB overage. This job deletes stale manifests using these
   # retention rules:
   #   keep — any digest referenced by an active Container App revision, an ACI
-  #          container group, or a Container Apps job template in this resource group
+  #          container group, a Container Apps job template, or an unfinished
+  #          job execution in this resource group
   #          (scale-to-zero apps and ACI sessions re-pull on start, so an
   #          in-use tag must keep resolving);
   #        — the `latest` tag (ACI sessions are launched from it);
@@ -493,8 +494,61 @@ jobs:
             done
             az container list -g "$RG" --query "[].containers[].image" -o tsv
             az container list -g "$RG" --query "[].initContainers[].image" -o tsv
-            az containerapp job list -g "$RG" --query "[].properties.template.containers[].image" -o tsv
-            az containerapp job list -g "$RG" --query "[].properties.template.initContainers[].image" -o tsv
+
+            job_image_filter='
+              def template_images:
+                .properties.template |
+                if type == "object" and (.containers | type == "array" and length > 0) and
+                   (.initContainers == null or (.initContainers | type == "array")) then
+                  (.containers[], (.initContainers // [])[]) | .image |
+                  if type == "string" and test("^\\S+$") then . else error("missing job image") end
+                else error("missing or incomplete job template") end;
+            '
+            jobs=$(az containerapp job list -g "$RG" --only-show-errors -o json \
+              --query '[].{id:id,properties:{template:{containers:properties.template.containers[].{image:image},initContainers:properties.template.initContainers[].{image:image}}}}')
+            job_ids=$(jq -rs --arg rg "$RG" '
+              if length != 1 or (.[0] | type != "array") then error("invalid job list") else .[0][] end |
+              .id | if type == "string" and
+                test("^/subscriptions/[a-f0-9-]{36}/resourceGroups/[a-z0-9_.()-]+/providers/Microsoft\\.App/jobs/[a-z][a-z0-9-]*$"; "i") and
+                ((split("/")[4] | ascii_downcase) == ($rg | ascii_downcase)) then . else error("invalid job resource ID") end
+            ' <<< "$jobs")
+            jq -r "$job_image_filter"'.[] | template_images' <<< "$jobs"
+
+            if [[ -n "$job_ids" ]]; then
+              arm=$(az cloud show --query endpoints.resourceManager --only-show-errors -o tsv)
+              if [[ ! "$arm" =~ ^https://[a-zA-Z0-9.-]+/?$ ]]; then
+                echo "::error::Invalid Azure Resource Manager endpoint; refusing cleanup." >&2
+                exit 1
+              fi
+              for job_id in $job_ids; do
+                # Older Azure CLI job execution commands discard nextLink.
+                # Read ARM pages explicitly so no unfinished execution is lost.
+                executions_url="${arm%/}${job_id}/executions"
+                page="${executions_url}?api-version=2025-07-01"
+                declare -A seen_pages=()
+                while [[ -n "$page" ]]; do
+                  page_path=${page%%\?*}
+                  if [[ "${page_path,,}" != "${executions_url,,}" || "$page" != *\??* ||
+                        "$page" == *[$' \t\r\n#']* || ${seen_pages["$page"]+seen} ]]; then
+                    echo "::error::Invalid or repeated job execution page; refusing cleanup." >&2
+                    exit 1
+                  fi
+                  seen_pages["$page"]=1
+                  executions=$(az rest --method get --url "$page" --only-show-errors -o json)
+                  jq -rs "$job_image_filter"'
+                    if length != 1 or (.[0].value | type != "array") then error("invalid job execution list") else .[0].value[] end |
+                    .properties.status as $status |
+                    if ($status | type != "string" or test("^\\s*$")) then error("missing job execution status")
+                    elif (["succeeded", "failed", "stopped"] | index($status | ascii_downcase)) == null then
+                      template_images
+                    else empty end
+                  ' <<< "$executions"
+                  page=$(jq -r '.nextLink |
+                    if . == null then empty elif type == "string" then . else error("invalid job execution continuation") end
+                  ' <<< "$executions")
+                done
+              done
+            fi
           )
           inuse_refs=$(awk -v prefix="$LOGIN/" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1)}' <<< "$inuse_refs" | sort -u)
           echo "In-use image refs in this registry:"

@@ -19,6 +19,12 @@ NESTED_INDEX = "sha256:" + "d" * 64
 TAG = "1" * 40
 IMAGE_TYPE = "application/vnd.oci.image.manifest.v1+json"
 INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
+ARM = "https://management.example.invalid"
+JOB_ID = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-fixture/providers/Microsoft.App/jobs/example-job"
+EXECUTIONS = ARM + JOB_ID + "/executions"
+FIRST_PAGE = EXECUTIONS + "?api-version=2025-07-01"
+SECOND_PAGE = FIRST_PAGE + "&%24skiptoken=second"
+EXTERNAL_IMAGE = "other.example.invalid/image:latest"
 
 
 def manifest(digest, *, tags=None, media_type=IMAGE_TYPE, updated="2025-01-01T00:00:00Z"):
@@ -27,6 +33,13 @@ def manifest(digest, *, tags=None, media_type=IMAGE_TYPE, updated="2025-01-01T00
 
 def index_body(*children):
     return {"schemaVersion": 2, "mediaType": INDEX_TYPE, "manifests": [{"digest": child} for child in children]}
+
+
+def template(main=EXTERNAL_IMAGE, init=None):
+    result = {"containers": [{"image": main}]}
+    if init is not None:
+        result["initContainers"] = [{"image": init}]
+    return result
 
 # Override az in the shell that executes the workflow. No account or network is used.
 FAKES = """
@@ -42,7 +55,16 @@ az() {
     "containerapp list -g") kind=apps ;;
     "containerapp revision list") kind=revision ;;
     "container list -g") kind=aci ;;
-    "containerapp job list") kind=job ;;
+    "containerapp job list")
+      [[ "$FAIL_AT" != job ]] || return 42
+      [[ "$query" == *id:* ]] || return 90
+      cat jobs.json; return ;;
+    "cloud show --query") echo "$ARM"; return ;;
+    "rest --method get")
+      echo "${args[4]}" >> calls
+      [[ "$FAIL_AT" != execution ]] || return 42
+      jq -er --arg url "${args[4]}" 'if has($url) then .[$url] | tojson else error("unexpected execution URL") end' execution-pages.json
+      return ;;
     "acr manifest list-metadata")
       if [[ " $* " == *" --top 1000 "* ]]; then cat capped-manifests.json; else cat manifests.json; fi
       return ;;
@@ -59,7 +81,7 @@ az() {
 """
 
 
-def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, bodies=None):
+def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, bodies=None, jobs=None, pages=None, calls=None):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         if metadata is None:
@@ -68,18 +90,28 @@ def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, bodies
         (root / "capped-manifests.json").write_text(json.dumps(metadata[:1000]))
         for digest, body in (bodies or {}).items():
             (root / f"{digest}.json").write_text("" if body is None else json.dumps(body))
+        if jobs is None:
+            jobs = [{"id": JOB_ID, "properties": {"template": template(
+                reference if in_use_by == "job" else EXTERNAL_IMAGE,
+                reference if in_use_by == "job-init" else None,
+            )}}] if in_use_by in ("job", "job-init") else []
+        (root / "jobs.json").write_text(json.dumps(jobs))
+        (root / "execution-pages.json").write_text(json.dumps({FIRST_PAGE: {"value": []}} if pages is None else pages))
+        (root / "calls").touch()
         (root / "deletes").touch()
         env = dict(PATH=os.environ["PATH"], HOME=str(root), ACR="example", LOGIN="example.invalid", RG="rg-fixture",
                    SHARED_ACR="true", IMAGE_REPO=REPO, EXTRA_IMAGES="[]", KEEP="0",
-                   FAIL_AT=fail_at, IN_USE_BY=in_use_by, REFERENCE=reference)
+                   ARM=ARM, FAIL_AT=fail_at, IN_USE_BY=in_use_by, REFERENCE=reference)
         result = subprocess.run(["bash", "-c", FAKES + CLEANUP], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
+        if calls is not None:
+            calls.extend((root / "calls").read_text().splitlines())
         return result, (root / "deletes").read_text().splitlines()
 
 
 class AcrCleanupTests(unittest.TestCase):
     def test_inventory_errors_stop_all_deletes(self):
-        for kind in ("apps", "revision", "revision-init", "aci", "aci-init", "job", "job-init"):
+        for kind in ("apps", "revision", "revision-init", "aci", "aci-init", "job"):
             with self.subTest(kind=kind):
                 result, deletes = run_cleanup(fail_at=kind)
                 self.assertEqual(deletes, [], result.stdout)
@@ -134,3 +166,57 @@ class AcrCleanupTests(unittest.TestCase):
                 result, deletes = run_cleanup(metadata=[manifest(UNUSED), invalid])
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(deletes, [], result.stdout)
+
+    def test_retains_overridden_images_from_unfinished_job_executions_on_later_pages(self):
+        for status in ("Running", "Processing", "Degraded", "Unknown", "NewProviderStatus"):
+            for container_template in (template(main=f"example.invalid/{REPO}@{ACTIVE}"),
+                                       template(init=f"example.invalid/{REPO}@{ACTIVE}")):
+                with self.subTest(status=status, container_template=container_template):
+                    calls = []
+                    pages = {
+                        FIRST_PAGE: {"value": [], "nextLink": SECOND_PAGE},
+                        SECOND_PAGE: {"value": [{"properties": {"status": status, "template": container_template}}]},
+                    }
+                    result, deletes = run_cleanup(in_use_by="job", reference=EXTERNAL_IMAGE, pages=pages, calls=calls)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+                    self.assertEqual(calls, [FIRST_PAGE, SECOND_PAGE])
+
+    def test_completed_job_executions_do_not_keep_an_old_image(self):
+        executions = [{"properties": {"status": status, "template": template(main=f"example.invalid/{REPO}@{ACTIVE}")}}
+                      for status in ("Succeeded", "Failed", "Stopped")]
+        result, deletes = run_cleanup(in_use_by="job", reference=EXTERNAL_IMAGE, pages={FIRST_PAGE: {"value": executions}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deletes, [f"{REPO}@{ACTIVE}", f"{REPO}@{UNUSED}"], result.stdout)
+
+    def test_failed_or_incomplete_job_execution_inventory_stops_deletion(self):
+        for response in ({}, {"value": [{"properties": {"status": "Running"}}]},
+                         {"value": [{"properties": {"template": template()}}]},
+                         {"value": [{"properties": {"status": "Running", "template": template(main=None)}}]},
+                         {"value": [], "nextLink": FIRST_PAGE},
+                         {"value": [], "nextLink": "https://wrong.example.invalid"},
+                         {"value": [], "nextLink": FIRST_PAGE.replace("/example-job/", "/another-job/")},
+                         {"value": [], "nextLink": SECOND_PAGE}):
+            with self.subTest(response=response):
+                result, deletes = run_cleanup(in_use_by="job", reference=EXTERNAL_IMAGE, pages={FIRST_PAGE: response})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(deletes, [], result.stdout)
+
+        result, deletes = run_cleanup(in_use_by="job", reference=EXTERNAL_IMAGE, fail_at="execution")
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertEqual(deletes, [], result.stdout)
+
+    def test_job_inventory_permits_empty_group_but_rejects_an_invalid_job(self):
+        calls = []
+        result, deletes = run_cleanup(jobs=[], calls=calls)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deletes, [f"{REPO}@{ACTIVE}", f"{REPO}@{UNUSED}"], result.stdout)
+        self.assertEqual(calls, [])
+
+        for invalid in ([{}], [{"id": JOB_ID}], [{"id": JOB_ID.replace("rg-fixture", "other-rg"),
+                                                 "properties": {"template": template()}}]):
+            with self.subTest(invalid=invalid):
+                result, deletes = run_cleanup(jobs=invalid, calls=calls)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(deletes, [], result.stdout)
+                self.assertEqual(calls, [])
