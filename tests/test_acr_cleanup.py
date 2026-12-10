@@ -63,10 +63,7 @@ az() {
       [[ " $* " == *" --all "* ]] || return 90
       kind=revision ;;
     "container list -g") kind=aci ;;
-    "containerapp job list")
-      [[ "$FAIL_AT" != job ]] || return 42
-      [[ "$query" == *id:* ]] || return 90
-      cat jobs.json; return ;;
+    "containerapp job list") kind=jobs ;;
     "cloud show --query") echo "$ARM"; return ;;
     "rest --method get")
       echo "${args[4]}" >> calls
@@ -139,7 +136,7 @@ def run_cleanup(*, fail_at="", in_use_by="", reference="", metadata=None, extra_
 
 class AcrCleanupTests(unittest.TestCase):
     def test_inventory_errors_stop_all_deletes(self):
-        for kind in ("apps", "revision", "aci", "job"):
+        for kind in ("apps", "revision", "aci", "jobs"):
             with self.subTest(kind=kind):
                 result, deletes = run_cleanup(fail_at=kind)
                 self.assertEqual(deletes, [], result.stdout)
@@ -189,7 +186,7 @@ class AcrCleanupTests(unittest.TestCase):
                                       inventory_reads=reads)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
-        self.assertEqual(reads, ["apps", "revision", "aci"])
+        self.assertEqual(reads, ["apps", "revision", "aci", "jobs"])
 
     def test_an_image_pinned_by_digest_survives_even_if_the_tag_has_moved(self):
         metadata = [manifest(ACTIVE), manifest(UNUSED, tags=[TAG])]
@@ -346,3 +343,22 @@ class AcrCleanupTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(deletes, [], result.stdout)
                 self.assertEqual(calls, [])
+
+    def test_job_inventory_rejects_null_entries_without_logging_job_variables(self):
+        marker = "synthetic-job-variable-must-stay-out-of-logs"
+        main = {"name": "main", "image": f"example.invalid/{REPO}@{ACTIVE}",
+                "env": [{"name": "SYNTHETIC_VARIABLE", "value": marker}]}
+        valid = {"id": JOB_ID, "properties": {"template": {"containers": [main]}}}
+        result, deletes = run_cleanup(jobs=[valid])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deletes, [f"{REPO}@{UNUSED}"], result.stdout)
+        self.assertNotIn(marker, result.stdout + result.stderr)
+
+        for invalid in ([valid, None],
+                        [{"id": JOB_ID, "properties": {"template": {"containers": [main, None]}}}],
+                        [{"id": JOB_ID, "properties": {"template": {"containers": [main], "initContainers": [None]}}}]):
+            with self.subTest(invalid=invalid):
+                result, deletes = run_cleanup(jobs=invalid)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(deletes, [], result.stdout)
+                self.assertNotIn(marker, result.stdout + result.stderr)

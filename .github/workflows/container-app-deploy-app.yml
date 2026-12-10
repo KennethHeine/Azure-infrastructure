@@ -517,15 +517,14 @@ jobs:
             groups=$(az container list -g "$RG" --only-show-errors -o json)
             jq -rs "$workload_filter"'inventory | container_images' <<< "$groups"
 
-            jobs=$(az containerapp job list -g "$RG" --only-show-errors -o json \
-              --query '[].{id:id,properties:{template:{containers:properties.template.containers[].{image:image},initContainers:properties.template.initContainers[].{image:image}}}}')
-            job_ids=$(jq -rs --arg rg "$RG" '
-              if length != 1 or (.[0] | type != "array") then error("invalid job list") else .[0][] end |
-              .id | if type == "string" and
+            # Keep raw JSON for validation, but emit only IDs and image refs.
+            jobs=$(az containerapp job list -g "$RG" --only-show-errors -o json)
+            job_ids=$(jq -rs --arg rg "$RG" "$workload_filter"'
+              inventory | .id | if type == "string" and
                 test("^/subscriptions/[a-f0-9-]{36}/resourceGroups/[a-z0-9_.()-]+/providers/Microsoft\\.App/jobs/[a-z][a-z0-9-]*$"; "i") and
                 ((split("/")[4] | ascii_downcase) == ($rg | ascii_downcase)) then . else error("invalid job resource ID") end
             ' <<< "$jobs")
-            jq -r "$workload_filter"'.[] | .properties.template | container_images' <<< "$jobs"
+            jq -rs "$workload_filter"'inventory | .properties.template | container_images' <<< "$jobs"
 
             if [[ -n "$job_ids" ]]; then
               arm=$(az cloud show --query endpoints.resourceManager --only-show-errors -o tsv)
