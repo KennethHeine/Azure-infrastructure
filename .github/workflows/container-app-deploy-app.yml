@@ -480,17 +480,23 @@ jobs:
 
           # 1. Image refs in use anywhere in this resource group. set -e: if
           #    any of these queries fails we abort here, deleting nothing.
+          app_names=$(az containerapp list -g "$RG" --query "[].name" -o tsv)
           inuse_refs=$(
-            for app in $(az containerapp list -g "$RG" --query "[].name" -o tsv); do
+            # Bash clears errexit inside command substitutions. Each inventory
+            # read must succeed before the cleanup can use the combined result.
+            set -e
+            for app in $app_names; do
               az containerapp revision list -n "$app" -g "$RG" \
                 --query "[?properties.active][].properties.template.containers[].image" -o tsv
               az containerapp revision list -n "$app" -g "$RG" \
                 --query "[?properties.active][].properties.template.initContainers[].image" -o tsv
             done
             az container list -g "$RG" --query "[].containers[].image" -o tsv
+            az container list -g "$RG" --query "[].initContainers[].image" -o tsv
             az containerapp job list -g "$RG" --query "[].properties.template.containers[].image" -o tsv
+            az containerapp job list -g "$RG" --query "[].properties.template.initContainers[].image" -o tsv
           )
-          inuse_refs=$(echo "$inuse_refs" | grep "^${LOGIN}/" | sed "s|^${LOGIN}/||" | sort -u || true)
+          inuse_refs=$(awk -v prefix="$LOGIN/" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1)}' <<< "$inuse_refs" | sort -u)
           echo "In-use image refs in this registry:"
           echo "$inuse_refs" | sed 's/^/  /'
 
@@ -522,8 +528,9 @@ jobs:
             meta=$(az acr manifest list-metadata -r "$ACR" -n "$repo" \
               --orderby time_desc --top 1000 -o json --only-show-errors)
 
-            inuse_tags=$(echo "$inuse_refs" | awk -F'[:@]' -v r="$repo" '$1==r && $0 ~ /:/ {split($0,a,":"); print a[2]}' | sed 's/@.*//' || true)
-            inuse_digests=$(echo "$inuse_refs" | grep "^${repo}@" | sed 's/.*@//' || true)
+            inuse_tags=$(awk -F'[:@]' -v r="$repo:" 'index($0, r) == 1 {print $2}' <<< "$inuse_refs")
+            # Both repo@digest and repo:tag@digest pin the manifest by digest.
+            inuse_digests=$(awk -F@ -v r="$repo" 'NF == 2 && ($1 == r || index($1, r ":") == 1) {print $2}' <<< "$inuse_refs")
 
             keep=$(echo "$meta" | jq -r --arg cutoff "$cutoff" --argjson keep "$KEEP" \
               --arg inuse_tags "$inuse_tags" --arg inuse_digests "$inuse_digests" '
