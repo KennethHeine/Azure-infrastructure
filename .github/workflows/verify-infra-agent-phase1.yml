@@ -1,0 +1,37 @@
+name: Verify Infra agent phase 1
+
+on:
+  pull_request:
+    paths:
+      - 'infra-agent/**'
+      - '.github/workflows/verify-infra-agent-phase1.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AZURE_CORE_COLLECT_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Compile and verify phase 1
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          export AZURE_CONFIG_DIR="$RUNNER_TEMP/infra-agent-az"
+          az bicep install --version v0.48.1
+          az bicep version | grep -F 'version 0.48.1 '
+          az bicep build --file infra-agent/identity.bicep --outfile "$RUNNER_TEMP/infra-agent-phase1.json"
+          python3 -B -m unittest discover -s infra-agent -p 'test_check_compiled.py'
+          python3 infra-agent/check_compiled.py "$RUNNER_TEMP/infra-agent-phase1.json"
+          printf 'Verified PR head %s\n' "$EXPECTED_HEAD"
+          sha256sum "$RUNNER_TEMP/infra-agent-phase1.json"
