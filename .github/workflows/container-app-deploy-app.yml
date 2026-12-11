@@ -423,10 +423,11 @@ jobs:
   # Post-deploy registry cleanup. Each deploy pushes <repo>:<sha> (+ extra
   # images) and the weekly base-image refresh leaves untagged manifests behind;
   # nothing else ever deletes, so a Basic ACR (10 GiB included) grows past its
-  # quota into per-GiB overage. This job deletes stale manifests while NEVER
-  # touching anything that could still be pulled:
+  # quota into per-GiB overage. This job deletes stale manifests using these
+  # retention rules:
   #   keep — any digest referenced by an active Container App revision, an ACI
-  #          container group, or a Container Apps job in this resource group
+  #          container group, a Container Apps job template, or an unfinished
+  #          job execution in this resource group
   #          (scale-to-zero apps and ACI sessions re-pull on start, so an
   #          in-use tag must keep resolving);
   #        — the `latest` tag (ACI sessions are launched from it);
@@ -480,17 +481,90 @@ jobs:
 
           # 1. Image refs in use anywhere in this resource group. set -e: if
           #    any of these queries fails we abort here, deleting nothing.
+          workload_filter='
+            def inventory:
+              if length == 1 and (.[0] | type == "array" and all(.[]; type == "object")) then .[0][]
+              else error("invalid workload inventory") end;
+            def container_images:
+              if type == "object" and (.containers | type == "array" and length > 0) and
+                 (.initContainers == null or (.initContainers | type == "array")) then
+                (.containers[], (.initContainers // [])[]) |
+                if type == "object" and (.image | type == "string" and test("\\A\\S+\\z")) then .image
+                else error("missing container image") end
+              else error("missing or incomplete container template") end;
+          '
+          # JMESPath projections drop nulls. Validate the full inventories
+          # before extracting names or images from them.
+          apps=$(az containerapp list -g "$RG" --only-show-errors -o json)
+          app_names=$(jq -rs "$workload_filter"'
+            inventory | .name |
+            if type == "string" and test("\\A[a-z][a-z0-9-]*\\z") then . else error("invalid app name") end
+          ' <<< "$apps")
           inuse_refs=$(
-            for app in $(az containerapp list -g "$RG" --query "[].name" -o tsv); do
-              az containerapp revision list -n "$app" -g "$RG" \
-                --query "[?properties.active][].properties.template.containers[].image" -o tsv
-              az containerapp revision list -n "$app" -g "$RG" \
-                --query "[?properties.active][].properties.template.initContainers[].image" -o tsv
+            # Bash clears errexit inside command substitutions. Each inventory
+            # read must succeed before the cleanup can use the combined result.
+            set -e
+            for app in $app_names; do
+              # --all avoids filtering out an unknown active state in the CLI.
+              revisions=$(az containerapp revision list -n "$app" -g "$RG" --all --only-show-errors -o json)
+              jq -rs "$workload_filter"'
+                inventory | .properties.active as $active |
+                if ($active | type) != "boolean" then error("invalid revision active state")
+                elif $active then .properties.template | container_images
+                else empty end
+              ' <<< "$revisions"
             done
-            az container list -g "$RG" --query "[].containers[].image" -o tsv
-            az containerapp job list -g "$RG" --query "[].properties.template.containers[].image" -o tsv
+            groups=$(az container list -g "$RG" --only-show-errors -o json)
+            jq -rs "$workload_filter"'inventory | container_images' <<< "$groups"
+
+            # Keep raw JSON for validation, but emit only IDs and image refs.
+            jobs=$(az containerapp job list -g "$RG" --only-show-errors -o json)
+            job_ids=$(jq -rs --arg rg "$RG" "$workload_filter"'
+              inventory | .id | if type == "string" and
+                test("^/subscriptions/[a-f0-9-]{36}/resourceGroups/[a-z0-9_.()-]+/providers/Microsoft\\.App/jobs/[a-z][a-z0-9-]*$"; "i") and
+                ((split("/")[4] | ascii_downcase) == ($rg | ascii_downcase)) then . else error("invalid job resource ID") end
+            ' <<< "$jobs")
+            jq -rs "$workload_filter"'inventory | .properties.template | container_images' <<< "$jobs"
+
+            if [[ -n "$job_ids" ]]; then
+              arm=$(az cloud show --query endpoints.resourceManager --only-show-errors -o tsv)
+              if [[ ! "$arm" =~ ^https://[a-zA-Z0-9.-]+/?$ ]]; then
+                echo "::error::Invalid Azure Resource Manager endpoint; refusing cleanup." >&2
+                exit 1
+              fi
+              for job_id in $job_ids; do
+                # Older Azure CLI job execution commands discard nextLink.
+                # Read ARM pages explicitly so no unfinished execution is lost.
+                executions_url="${arm%/}${job_id}/executions"
+                page="${executions_url}?api-version=2025-07-01"
+                declare -A seen_pages=()
+                while [[ -n "$page" ]]; do
+                  page_path=${page%%\?*}
+                  if [[ "${page_path,,}" != "${executions_url,,}" || "$page" != *\??* ||
+                        "$page" == *[$' \t\r\n#']* || ${seen_pages["$page"]+seen} ]]; then
+                    echo "::error::Invalid or repeated job execution page; refusing cleanup." >&2
+                    exit 1
+                  fi
+                  seen_pages["$page"]=1
+                  executions=$(az rest --method get --url "$page" --only-show-errors -o json)
+                  jq -rs "$workload_filter"'
+                    if length != 1 or (.[0].value | type != "array") then error("invalid job execution list") else .[0].value[] end |
+                    .properties.status as $status |
+                    if ($status | type != "string" or test("^\\s*$")) then error("missing job execution status")
+                    elif (["succeeded", "failed", "stopped"] | index($status | ascii_downcase)) == null then
+                      .properties.template | container_images
+                    else empty end
+                  ' <<< "$executions"
+                  page=$(jq -r '.nextLink |
+                    if . == null then empty
+                    elif type == "string" and length > 0 then .
+                    else error("invalid job execution continuation") end
+                  ' <<< "$executions")
+                done
+              done
+            fi
           )
-          inuse_refs=$(echo "$inuse_refs" | grep "^${LOGIN}/" | sed "s|^${LOGIN}/||" | sort -u || true)
+          inuse_refs=$(awk -v prefix="$LOGIN/" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1)}' <<< "$inuse_refs" | sort -u)
           echo "In-use image refs in this registry:"
           echo "$inuse_refs" | sed 's/^/  /'
 
@@ -517,49 +591,110 @@ jobs:
 
           for repo in $repos; do
             echo "=== repository: $repo"
-            # time_desc so the newest-N slice below is correct; if a registry
-            # ever exceeds --top, the unseen tail is simply not deleted yet.
+            # The CLI follows continuation links when --top is omitted. An
+            # older index can reference a child that sorts ahead of it.
             meta=$(az acr manifest list-metadata -r "$ACR" -n "$repo" \
-              --orderby time_desc --top 1000 -o json --only-show-errors)
+              --orderby time_desc -o json --only-show-errors)
+            if ! jq -es '
+              def utc_update_time:
+                type == "string" and
+                test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$") and
+                ((.[0:19] + "Z") as $whole |
+                  try (($whole | fromdateiso8601 | todateiso8601) == $whole) catch false);
+              length == 1 and (.[0] | type == "array" and all(.[];
+                (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")) and
+                (.lastUpdateTime | utc_update_time) and
+                (.tags == null or (.tags | type == "array" and all(.[]; type == "string"))) and
+                (.mediaType == null or (.mediaType | type == "string")) and
+                (.references == null or (.references | type == "array"))) and
+              ([.[].digest] | length == (unique | length)))
+            ' <<< "$meta" >/dev/null; then
+              echo "::error::Invalid manifest inventory for $repo; refusing cleanup."
+              exit 1
+            fi
 
-            inuse_tags=$(echo "$inuse_refs" | awk -F'[:@]' -v r="$repo" '$1==r && $0 ~ /:/ {split($0,a,":"); print a[2]}' | sed 's/@.*//' || true)
-            inuse_digests=$(echo "$inuse_refs" | grep "^${repo}@" | sed 's/.*@//' || true)
+            inuse_tags=$(awk -F: -v r="$repo" '
+              $0 == r {print "latest"}
+              $1 == r && NF == 2 && $0 !~ /@/ {print $2}
+            ' <<< "$inuse_refs")
+            # A digest pin is authoritative even when the optional tag has moved or disappeared.
+            inuse_digests=$(awk -F@ -v r="$repo" 'NF == 2 && ($1 == r || index($1, r ":") == 1) {print $2}' <<< "$inuse_refs")
 
-            keep=$(echo "$meta" | jq -r --arg cutoff "$cutoff" --argjson keep "$KEEP" \
+            keep=$(jq -r --arg cutoff "$cutoff" --argjson keep "$KEEP" --arg repo "$repo" \
               --arg inuse_tags "$inuse_tags" --arg inuse_digests "$inuse_digests" '
               ($inuse_tags    | split("\n") | map(select(length>0))) as $itags |
               ($inuse_digests | split("\n") | map(select(length>0))) as $idigs |
-              [ .[] | select(
-                  ((.tags // []) | any(. == "latest")) or
-                  ((.tags // []) | any(test("^[0-9a-f]{40}$") | not)) or
-                  ((.tags // []) | any(. as $t | $itags | index($t))) or
-                  (.digest as $d | $idigs | index($d)) or
-                  ((.lastUpdateTime[0:19]) > $cutoff)
-                ) | .digest ] +
-              [ [ .[] | select((.tags // []) | length > 0) ] | .[0:$keep][] | .digest ]
-              | unique | .[]')
+              if ($itags - [ .[] | (.tags // [])[] ]) != [] or ($idigs - [ .[].digest ]) != [] then
+                error("unresolved in-use image refs in \($repo); refusing cleanup")
+              else
+                # Normalize UTC suffixes and all-zero fractions while preserving newer fractional timestamps.
+                [ .[] | select(
+                    ((.tags // []) | any(. == "latest")) or
+                    ((.tags // []) | any(test("^[0-9a-f]{40}$") | not)) or
+                    ((.tags // []) | any(. as $t | $itags | index($t))) or
+                    (.digest as $d | $idigs | index($d)) or
+                    ((.lastUpdateTime | sub("(\\.0+)?(Z|\\+00:00)$"; "")) > $cutoff)
+                  ) | .digest ] +
+                [ [ .[] | select((.tags // []) | length > 0) ] | .[0:$keep][] | .digest ]
+                | unique | .[]
+              end
+            ' <<< "$meta")
 
-            # Children of kept multi-arch indexes are kept too.
+            # A kept OCI index can itself reference another index. Walk every
+            # retained descendant before deciding which manifests to delete.
+            # ACR metadata can omit mediaType and expose references instead.
+            inventory=$(jq -r '
+              sort_by(.digest)[] |
+              [ .digest,
+                (if ((.references // []) | length > 0) or ((.mediaType // "") | test("image.index|manifest.list")) then "index"
+                 elif ((.mediaType // "") | test("^(application/vnd.oci.image.manifest.v1|application/vnd.docker.distribution.manifest.v[12])\\+json$"))
+                      or (.mediaType == null and .references == []) then "leaf"
+                 else "unknown" end),
+                ((.tags // []) | join(",")) ] | @tsv
+            ' <<< "$meta")
+            declare -A kinds=()
+            while IFS=$'\t' read -r d kind tags; do
+              if [[ -n "$d" ]]; then kinds[$d]=$kind; fi
+            done <<< "$inventory"
+            pending=()
+            declare -A retained=()
             for d in $keep; do
-              mt=$(echo "$meta" | jq -r --arg d "$d" '.[] | select(.digest==$d) | .mediaType')
-              case "$mt" in
-                *image.index*|*manifest.list*)
-                  kids=$(az acr manifest show -r "$ACR" -n "${repo}@${d}" -o json --only-show-errors | jq -r '.manifests[].digest')
-                  keep=$(printf '%s\n%s\n' "$keep" "$kids" | sort -u)
-                  ;;
-              esac
+              retained[$d]=1
+              pending+=("$d")
+            done
+            for ((i=0; i<${#pending[@]}; i++)); do
+              d=${pending[i]}
+              kind=${kinds[$d]-}
+              if [[ -z "$kind" ]]; then
+                echo "::error::Missing retained manifest ${repo}@${d}; refusing cleanup."
+                exit 1
+              fi
+              if [[ "$kind" == "leaf" ]]; then continue; fi
+              kids=$(az acr manifest show -r "$ACR" -n "${repo}@${d}" -o json --only-show-errors | jq -rs --arg kind "$kind" '
+                if length != 1 or (.[0] | type != "object") then error("invalid manifest body") else .[0] end |
+                if $kind == "index" or has("manifests") or ((.mediaType // "") | test("image.index|manifest.list")) then
+                  .manifests | if type == "array" and all(.[];
+                    (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))) then .[].digest
+                  else error("invalid manifest index") end
+                elif has("layers") or has("fsLayers") or has("blobs") then empty
+                else error("unrecognized manifest body") end
+              ')
+              for child in $kids; do
+                if [[ -v retained[$child] ]]; then continue; fi
+                retained[$child]=1
+                pending+=("$child")
+              done
             done
 
-            all=$(echo "$meta" | jq -r '.[].digest')
-            for d in $(comm -23 <(echo "$all" | sort -u) <(echo "$keep" | sort -u)); do
-              tags=$(echo "$meta" | jq -r --arg d "$d" '.[] | select(.digest==$d) | (.tags // []) | join(",")')
+            while IFS=$'\t' read -r d kind tags; do
+              if [[ -z "$d" || -v retained[$d] ]]; then continue; fi
               echo "deleting ${repo}@${d} tags=[${tags}]"
-              if az acr repository delete -n "$ACR" --image "${repo}@${d}" --yes --only-show-errors; then
+              if az acr repository delete -n "$ACR" --image "${repo}@${d}" --yes --only-show-errors </dev/null; then
                 deleted=$((deleted+1))
               else
                 echo "::warning::Failed to delete ${repo}@${d}; leaving it for the next run."
               fi
-            done
+            done <<< "$inventory"
           done
 
           after=$(usage)

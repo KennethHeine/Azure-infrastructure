@@ -1,0 +1,20 @@
+name: Test registry cleanup
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/container-app-deploy-app.yml
+      - .github/workflows/test-acr-cleanup.yml
+      - tests/test_acr_cleanup.py
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check image retention against a simulated Azure CLI
+        run: python3 -m unittest discover -s tests -p test_acr_cleanup.py -v
